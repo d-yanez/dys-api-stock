@@ -74,14 +74,13 @@ export default class StockMongoRepository extends StockRepository {
   }
 
   /**
-   * Read-only title/SKU search.
+   * First search read: the rows whose title matches (or the exact SKU), one per
+   * SKU and location, used to select and order the matching SKUs.
    *
    * No index is added: the title predicate is an unanchored, case- and
    * accent-insensitive regex, which cannot use a title index, and the existing
    * unique { sku, location } index already serves the exact-SKU branch.
-   * The local sheet collection holds one row per SKU and location (thousands at
-   * most), so all matching rows are read to keep `total` exact; maxTimeMS bounds
-   * the query time instead of a row cap.
+   * maxTimeMS bounds the query time instead of a row cap.
    */
   async searchByTitleOrSku({ titleRegex, exactSku }) {
     logger.info('Repo: iniciando searchByTitleOrSku', {
@@ -98,7 +97,7 @@ export default class StockMongoRepository extends StockRepository {
     const result = await this.StockItemModel.find(
       conditions.length === 1 ? conditions[0] : { $or: conditions }
     )
-      .select({ _id: 0, sku: 1, title: 1, stock: 1, location: 1 })
+      .select({ _id: 0, sku: 1, title: 1, location: 1 })
       .sort({ sku: 1, location: 1 })
       .maxTimeMS(SEARCH_MAX_TIME_MS)
       .lean();
@@ -106,6 +105,31 @@ export default class StockMongoRepository extends StockRepository {
     logger.info('Repo: resultado searchByTitleOrSku', {
       location: 'StockMongoRepository.searchByTitleOrSku',
       exactSku,
+      count: result.length
+    });
+    return result;
+  }
+
+  /**
+   * Second search read (C5): every location row of the selected SKUs, so the
+   * per-SKU total is not limited to the rows whose title matched. Read-only and
+   * bounded to the same 3 s query time.
+   */
+  async findRowsBySkus(skus) {
+    logger.info('Repo: iniciando findRowsBySkus', {
+      location: 'StockMongoRepository.findRowsBySkus',
+      skus
+    });
+
+    const result = await this.StockItemModel.find({ sku: { $in: skus } })
+      .select({ _id: 0, sku: 1, title: 1, stock: 1, location: 1, stockItemId: 1 })
+      .sort({ sku: 1, location: 1 })
+      .maxTimeMS(SEARCH_MAX_TIME_MS)
+      .lean();
+
+    logger.info('Repo: resultado findRowsBySkus', {
+      location: 'StockMongoRepository.findRowsBySkus',
+      skus,
       count: result.length
     });
     return result;

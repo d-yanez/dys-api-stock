@@ -35,11 +35,16 @@ const SEARCH_DEFAULT_LIMIT = 10;
 const SEARCH_MAX_LIMIT = 20;
 const SEARCH_MIN_QUERY_LENGTH = 2;
 const SEARCH_MAX_QUERY_LENGTH = 64;
+// Combining diacritical marks (U+0300-U+036F) left after a base letter by NFD.
+const COMBINING_MARKS = /[\u0300-\u036F]/g;
+const OPTIONAL_COMBINING_MARKS = '[\\u0300-\\u036F]*';
+const IS_LETTER = /\p{L}/u;
 
 /**
- * Accent folds are expanded into regex character classes, so the existing data
- * (which stores the sheet's original accents) matches with no stored
- * normalization and no data migration. The `i` flag covers letter case.
+ * Accent folds are expanded into regex character classes, and every letter also
+ * accepts trailing combining marks. Together with the `i` flag and the NFD-stripped
+ * query this matches precomposed and decomposed (NFD) titles alike, with no stored
+ * normalization and no data migration.
  */
 const ACCENT_FOLDS = ['aáàâäã', 'eéèëê', 'iíìîï', 'oóòôöõ', 'uúùûü', 'nñ', 'cç', 'yýÿ'];
 const ACCENT_LOOKUP = new Map();
@@ -50,6 +55,7 @@ for (const fold of ACCENT_FOLDS) {
 }
 
 const escapeRegexChar = (char) => char.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const stripCombiningMarks = (text) => text.normalize('NFD').replace(COMBINING_MARKS, '');
 
 class StockSearchQueryError extends Error {
   constructor(message) {
@@ -59,12 +65,13 @@ class StockSearchQueryError extends Error {
   }
 }
 
-/** Builds the escaped, accent-folded, case-insensitive title regex. */
+/** Builds the escaped, accent-folded, composition-tolerant, case-insensitive title regex. */
 export const buildTitleSearchRegex = (query) => {
   let source = '';
-  for (const char of query.toLowerCase()) {
+  for (const char of stripCombiningMarks(query).toLowerCase()) {
     const fold = ACCENT_LOOKUP.get(char);
-    source += fold === undefined ? escapeRegexChar(char) : `[${fold}]`;
+    const base = fold === undefined ? escapeRegexChar(char) : `[${fold}]`;
+    source += IS_LETTER.test(char) ? `${base}${OPTIONAL_COMBINING_MARKS}` : base;
   }
   return new RegExp(source, 'i');
 };
@@ -78,23 +85,32 @@ const parseSearchQuery = (raw) => {
   if (q.length < SEARCH_MIN_QUERY_LENGTH || q.length > SEARCH_MAX_QUERY_LENGTH) {
     throw new StockSearchQueryError('q debe tener entre 2 y 64 caracteres');
   }
+  // A query made only of combining marks normalizes to nothing, which would match
+  // every title; require the text that is actually matched to keep the minimum.
+  if (stripCombiningMarks(q).length < SEARCH_MIN_QUERY_LENGTH) {
+    throw new StockSearchQueryError('q debe tener entre 2 y 64 caracteres');
+  }
   return q;
 };
 
-// Missing or unusable limit falls back to the default (C5 defines no 400 for it).
+// Absent limit -> default; above the maximum -> capped; explicit but not a
+// positive integer -> invalid_query (C5 corrected in L84).
 const parseSearchLimit = (raw) => {
-  if (typeof raw !== 'string') {
+  if (raw === undefined) {
     return SEARCH_DEFAULT_LIMIT;
+  }
+  if (typeof raw !== 'string') {
+    throw new StockSearchQueryError('limit debe ser un entero positivo');
   }
 
   const text = raw.trim();
   if (!/^\d+$/.test(text)) {
-    return SEARCH_DEFAULT_LIMIT;
+    throw new StockSearchQueryError('limit debe ser un entero positivo');
   }
 
   const value = Number(text);
   if (!Number.isSafeInteger(value) || value < 1) {
-    return SEARCH_DEFAULT_LIMIT;
+    throw new StockSearchQueryError('limit debe ser un entero positivo');
   }
   return Math.min(value, SEARCH_MAX_LIMIT);
 };
@@ -108,7 +124,35 @@ const parseExactSku = (query) => {
   return Number.isSafeInteger(sku) ? sku : null;
 };
 
-const groupSearchRows = (rows) => {
+// One entry per matching SKU, titled by its first matching row.
+const collectSearchMatches = (rows) => {
+  const matches = new Map();
+
+  for (const row of rows) {
+    const sku = Number(row.sku);
+    if (!Number.isFinite(sku) || matches.has(sku)) {
+      continue;
+    }
+    matches.set(sku, { sku, title: typeof row.title === 'string' ? row.title : '' });
+  }
+
+  return [...matches.values()];
+};
+
+const orderSearchMatches = (matches, exactSku) => matches.sort((a, b) => {
+  const aExact = exactSku !== null && a.sku === exactSku;
+  const bExact = exactSku !== null && b.sku === exactSku;
+  if (aExact !== bExact) {
+    return aExact ? -1 : 1;
+  }
+
+  const byTitle = a.title.localeCompare(b.title, 'es', { sensitivity: 'base' });
+  return byTitle !== 0 ? byTitle : a.sku - b.sku;
+});
+
+// Totals cover every location row of the selected SKUs (C5), not only the rows
+// whose title matched; the item title still comes from the matching row.
+const groupSearchRows = (rows, titlesBySku) => {
   const groups = new Map();
 
   for (const row of rows) {
@@ -119,31 +163,28 @@ const groupSearchRows = (rows) => {
 
     const stock = Number(row.stock ?? 0);
     const normalizedStock = Number.isFinite(stock) ? stock : 0;
-    const group = groups.get(sku) ?? {
-      sku,
-      title: typeof row.title === 'string' ? row.title : '',
-      total: 0,
-      locations: []
-    };
+    let group = groups.get(sku);
+
+    if (group === undefined) {
+      group = {
+        sku,
+        title: titlesBySku.get(sku) ?? (typeof row.title === 'string' ? row.title : ''),
+        total: 0,
+        locations: []
+      };
+      groups.set(sku, group);
+    }
 
     group.total += normalizedStock;
-    group.locations.push({ location: row.location, stock: normalizedStock });
-    groups.set(sku, group);
+    const location = { location: row.location, stock: normalizedStock };
+    if (typeof row.stockItemId === 'string' && row.stockItemId !== '') {
+      location.stockItemId = row.stockItemId;
+    }
+    group.locations.push(location);
   }
 
   return [...groups.values()];
 };
-
-const orderSearchGroups = (groups, exactSku) => groups.sort((a, b) => {
-  const aExact = exactSku !== null && a.sku === exactSku;
-  const bExact = exactSku !== null && b.sku === exactSku;
-  if (aExact !== bExact) {
-    return aExact ? -1 : 1;
-  }
-
-  const byTitle = a.title.localeCompare(b.title, 'es', { sensitivity: 'base' });
-  return byTitle !== 0 ? byTitle : a.sku - b.sku;
-});
 
 const searchResponseItem = (group) => ({
   sku: String(group.sku),
@@ -155,9 +196,9 @@ const searchResponseItem = (group) => ({
 });
 
 /**
- * Read-only product search by title (accent/case-insensitive substring) plus an
- * exact SKU match when the query is numeric. Grouped by SKU and ordered
- * exact-SKU first, then by title.
+ * Read-only product search by title (accent/case-insensitive substring, tolerant
+ * to Unicode composition) plus an exact SKU match when the query is numeric.
+ * Ordered exact-SKU first then title, grouped by SKU.
  */
 export const searchStock = (repository) => async ({ q, limit }) => {
   const query = parseSearchQuery(q);
@@ -172,14 +213,24 @@ export const searchStock = (repository) => async ({ q, limit }) => {
     exactSku
   });
 
-  const rows = await repository.searchByTitleOrSku({ titleRegex, exactSku });
-  const items = orderSearchGroups(groupSearchRows(rows), exactSku)
-    .slice(0, maxItems)
+  const matches = await repository.searchByTitleOrSku({ titleRegex, exactSku });
+  const ordered = orderSearchMatches(collectSearchMatches(matches), exactSku).slice(0, maxItems);
+  const titlesBySku = new Map(ordered.map(match => [match.sku, match.title]));
+
+  // Bounded second read: all rows of at most `maxItems` SKUs, one query.
+  const rows = ordered.length === 0
+    ? []
+    : await repository.findRowsBySkus(ordered.map(match => match.sku));
+  const groupsBySku = new Map(groupSearchRows(rows, titlesBySku).map(group => [group.sku, group]));
+  const items = ordered
+    .map(match => groupsBySku.get(match.sku))
+    .filter(group => group !== undefined)
     .map(searchResponseItem);
 
   logger.info('UseCase: searchStock salida', {
     location: 'searchStock',
     q: query,
+    matches: matches.length,
     records: rows.length,
     items: items.length
   });

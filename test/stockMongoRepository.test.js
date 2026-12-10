@@ -189,18 +189,17 @@ test('transient pre-commit conflicts stop after the bounded retry limit', async 
   assert.equal(isRetryableTransactionError(transient), true);
 });
 
-test('search is read-only, bounded to 3s and scoped to title plus exact sku', async () => {
+const searchModelDouble = (rows) => {
   const calls = [];
   const filters = [];
   const writes = [];
-  const returned = [{ sku: 5, title: 'Café Molido', stock: 1, location: 'BODEGA' }];
   const chain = {
     select(projection) { calls.push(['select', projection]); return chain; },
     sort(spec) { calls.push(['sort', spec]); return chain; },
     maxTimeMS(ms) { calls.push(['maxTimeMS', ms]); return chain; },
-    async lean() { calls.push(['lean']); return returned; }
+    async lean() { calls.push(['lean']); return rows; }
   };
-  const StockItemModel = {
+  const model = {
     find(filter) { filters.push(filter); return chain; },
     findOne() { writes.push('findOne'); throw new Error('search must be read-only'); },
     findOneAndUpdate() { writes.push('findOneAndUpdate'); throw new Error('search must be read-only'); },
@@ -209,10 +208,16 @@ test('search is read-only, bounded to 3s and scoped to title plus exact sku', as
   };
   const repository = new StockMongoRepository({
     mongoose: {},
-    StockItemModel,
+    StockItemModel: model,
     StockUpdateEventModel: {},
     StockSourceCursorModel: {}
   });
+  return { repository, calls, filters, writes };
+};
+
+test('the first search read is read-only, bounded to 3s and scoped to title plus exact sku', async () => {
+  const returned = [{ sku: 5, title: 'Café Molido', location: 'BODEGA' }];
+  const { repository, calls, filters, writes } = searchModelDouble(returned);
   const titleRegex = /caf[eé]/i;
 
   const result = await repository.searchByTitleOrSku({ titleRegex, exactSku: 405 });
@@ -220,7 +225,7 @@ test('search is read-only, bounded to 3s and scoped to title plus exact sku', as
   assert.deepEqual(result, returned);
   assert.deepEqual(filters, [{ $or: [{ sku: 405 }, { title: { $regex: titleRegex } }] }]);
   assert.deepEqual(calls, [
-    ['select', { _id: 0, sku: 1, title: 1, stock: 1, location: 1 }],
+    ['select', { _id: 0, sku: 1, title: 1, location: 1 }],
     ['sort', { sku: 1, location: 1 }],
     ['maxTimeMS', 3000],
     ['lean']
@@ -229,6 +234,26 @@ test('search is read-only, bounded to 3s and scoped to title plus exact sku', as
 
   await repository.searchByTitleOrSku({ titleRegex, exactSku: null });
   assert.deepEqual(filters[1], { title: { $regex: titleRegex } });
+});
+
+test('the second search read fetches every row of the requested skus, read-only and bounded to 3s', async () => {
+  const returned = [
+    { sku: 5, title: 'Café Molido', stock: 1, location: 'BODEGA', stockItemId: 'item-1' },
+    { sku: 5, title: 'Café Molido', stock: 0, location: 'TIENDA' }
+  ];
+  const { repository, calls, filters, writes } = searchModelDouble(returned);
+
+  const result = await repository.findRowsBySkus([5, 6]);
+
+  assert.deepEqual(result, returned);
+  assert.deepEqual(filters, [{ sku: { $in: [5, 6] } }]);
+  assert.deepEqual(calls, [
+    ['select', { _id: 0, sku: 1, title: 1, stock: 1, location: 1, stockItemId: 1 }],
+    ['sort', { sku: 1, location: 1 }],
+    ['maxTimeMS', 3000],
+    ['lean']
+  ]);
+  assert.deepEqual(writes, []);
 });
 
 test('findOneAndUpdate calls pin the Mongoose 9 options for pipeline updates and returnDocument', async () => {

@@ -9,13 +9,19 @@ const { createApp } = await import('../src/app.js');
 const { API_KEY } = await import('../src/infrastructure/config/index.js');
 
 const searchRepository = (rows) => {
-  const calls = { searches: [], writes: 0 };
+  const calls = { searches: [], skuReads: [], writes: 0 };
   return {
     calls,
     async searchByTitleOrSku({ titleRegex, exactSku }) {
       calls.searches.push({ source: titleRegex.source, flags: titleRegex.flags, exactSku });
       return rows
         .filter(row => (exactSku !== null && Number(row.sku) === exactSku) || titleRegex.test(row.title))
+        .map(row => ({ ...row }));
+    },
+    async findRowsBySkus(skus) {
+      calls.skuReads.push([...skus]);
+      return rows
+        .filter(row => skus.includes(Number(row.sku)))
         .map(row => ({ ...row }));
     },
     async upsertStock() { calls.writes++; throw new Error('search route must be read-only'); },
@@ -48,7 +54,16 @@ test('search rejects queries outside 2..64 trimmed characters without touching t
   const repository = searchRepository([{ sku: 1, title: 'Arroz', location: 'BODEGA', stock: 1 }]);
 
   await withApp({ repository }, async (baseUrl) => {
-    const invalid = ['', '?q=', '?q=a', '?q=%20a%20', `?q=${'a'.repeat(65)}`, '?q=a&q=b'];
+    const invalid = [
+      '',
+      '?q=',
+      '?q=a',
+      '?q=%20a%20',
+      `?q=${'a'.repeat(65)}`,
+      '?q=a&q=b',
+      // Only combining marks: it normalizes to nothing and would match every title.
+      '?q=%CC%81%CC%81'
+    ];
     for (const query of invalid) {
       const { status, body } = await search(baseUrl, query);
       assert.equal(status, 400, query);
@@ -186,9 +201,7 @@ test('search default limit is 10 and the maximum is 20', async () => {
       ['?q=cafe', 10],
       ['?q=cafe&limit=5', 5],
       ['?q=cafe&limit=20', 20],
-      ['?q=cafe&limit=100', 20],
-      ['?q=cafe&limit=abc', 10],
-      ['?q=cafe&limit=0', 10]
+      ['?q=cafe&limit=100', 20]
     ];
     for (const [query, count] of expectations) {
       const { status, body } = await search(baseUrl, query);
@@ -196,6 +209,70 @@ test('search default limit is 10 and the maximum is 20', async () => {
       assert.equal(body.items.length, count, query);
       assert.equal(body.items[0].sku, '1000', query);
     }
+
+    // The extra read only asks for the limited SKUs, in response order.
+    assert.deepEqual(repository.calls.skuReads[0], [1000, 1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009]);
+    assert.deepEqual(repository.calls.skuReads[1], [1000, 1001, 1002, 1003, 1004]);
+    assert.deepEqual(repository.calls.skuReads[3].length, 20);
+  });
+});
+
+test('search rejects an explicit limit that is not a positive integer', async () => {
+  const repository = searchRepository([{ sku: 1, title: 'Arroz', location: 'BODEGA', stock: 1 }]);
+
+  await withApp({ repository }, async (baseUrl) => {
+    for (const query of ['?q=arroz&limit=abc', '?q=arroz&limit=0', '?q=arroz&limit=-1', '?q=arroz&limit=', '?q=arroz&limit=1.5', '?q=arroz&limit=1&limit=2']) {
+      const { status, body } = await search(baseUrl, query);
+      assert.equal(status, 400, query);
+      assert.deepEqual(body, { error: 'invalid_query' }, query);
+    }
+    assert.equal(repository.calls.searches.length, 0);
+    assert.equal(repository.calls.skuReads.length, 0);
+  });
+});
+
+test('search totals cover every location row of a matching SKU', async () => {
+  const repository = searchRepository([
+    { sku: 11, title: 'Cafe molido', location: 'A', stock: 3, stockItemId: 'item-a' },
+    { sku: 11, title: 'Producto sin titulo actualizado', location: 'B', stock: 7 },
+    { sku: 12, title: 'Cafe en grano', location: 'A', stock: 2 }
+  ]);
+
+  await withApp({ repository }, async (baseUrl) => {
+    const { status, body } = await search(baseUrl, '?q=cafe');
+    assert.equal(status, 200);
+    assert.deepEqual(body, {
+      items: [
+        {
+          sku: '12',
+          title: 'Cafe en grano',
+          total: 2,
+          locations: [{ location: 'A', stock: 2 }]
+        },
+        {
+          sku: '11',
+          title: 'Cafe molido',
+          total: 10,
+          locations: [
+            { location: 'A', stock: 3, stockItemId: 'item-a' },
+            { location: 'B', stock: 7 }
+          ]
+        }
+      ]
+    });
+    // Only the matching SKUs are read, never the whole collection, in response order.
+    assert.deepEqual(repository.calls.skuReads, [[12, 11]]);
+  });
+});
+
+test('search skips the second read when nothing matches', async () => {
+  const repository = searchRepository([{ sku: 1, title: 'Arroz', location: 'BODEGA', stock: 1 }]);
+
+  await withApp({ repository }, async (baseUrl) => {
+    const { status, body } = await search(baseUrl, '?q=fideos');
+    assert.equal(status, 200);
+    assert.deepEqual(body, { items: [] });
+    assert.deepEqual(repository.calls.skuReads, []);
   });
 });
 
