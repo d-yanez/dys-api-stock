@@ -230,3 +230,34 @@ test('search is read-only, bounded to 3s and scoped to title plus exact sku', as
   await repository.searchByTitleOrSku({ titleRegex, exactSku: null });
   assert.deepEqual(filters[1], { title: { $regex: titleRegex } });
 });
+
+test('findOneAndUpdate calls pin the Mongoose 9 options for pipeline updates and returnDocument', async () => {
+  const now = new Date('2026-12-10T00:00:00.000Z');
+  const captured = [];
+  const { mongoose, sessions } = sessionFactory(work => work());
+  const models = modelsWith();
+  models.StockItemModel.findOneAndUpdate = (filter, update, options) => {
+    captured.push({ filter, update, options });
+    return query({ sku: event.sku, stock: event.stock, location: event.location });
+  };
+  const repository = repositoryWith(mongoose, models);
+
+  await repository.upsertStock({ sku: 7, stock: 2, location: 'BODEGA' });
+  await repository.addStockByItemId({ stockItemId: 'item-1', qty: 3, now });
+  await repository.subStockByItemId({ stockItemId: 'item-1', qty: 3, now });
+  await repository.processStockUpdateEvent(event);
+
+  assert.equal(captured.length, 4);
+  assert.deepEqual(captured[0].options, { upsert: true, returnDocument: 'after' });
+  assert.deepEqual(captured[1].options, { returnDocument: 'before' });
+  // Mongoose 9 throws on update pipelines unless the call opts in explicitly.
+  assert.deepEqual(captured[2].options, { returnDocument: 'before', updatePipeline: true });
+  assert.ok(Array.isArray(captured[2].update), 'the subtraction keeps the aggregation pipeline form');
+  assert.deepEqual(captured[2].update, [
+    { $set: { stock: { $max: [0, { $subtract: ['$stock', 3] }] }, lastUpdate: now } }
+  ]);
+  assert.equal(captured[3].options.upsert, true);
+  assert.equal(captured[3].options.returnDocument, 'after');
+  assert.equal(typeof captured[3].options.session, 'object');
+  assert.equal(sessions.length, 1);
+});

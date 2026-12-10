@@ -4,9 +4,20 @@ Microservicio para consulta y actualización de stock, con notificaciones autom�
 
 ## Requisitos
 
-- Node.js 20
+- Node.js >= 20.19.0 (requisito del driver mongodb 7 que usa mongoose 9; la imagen
+  `node:20-slim` del Dockerfile cumple, verificado en v20.20.2)
 - MongoDB (URI en variable de entorno)
 - Bot de Telegram (TOKEN y CHAT_ID en variables de entorno)
+
+## Dependencias y lockfiles
+
+- La instalación de entrega (Dockerfile y CI) usa **pnpm**: `pnpm install --prod
+  --frozen-lockfile --ignore-scripts` con `pnpm-lock.yaml`. Ese es el lockfile de
+  referencia y el único al que aplica la política de `.npmrc`
+  (`minimum-release-age`, overrides, hosts permitidos).
+- `package-lock.json` se mantiene coherente para un `npm ci` local: mismas versiones
+  de `mongoose`/`mongodb`/`express`/`axios` que `pnpm-lock.yaml`, aunque npm no
+  implementa `minimum-release-age` ni lee `pnpm.overrides`.
 
 ## Instalación y uso en local
 

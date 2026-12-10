@@ -132,7 +132,7 @@ export default class StockMongoRepository extends StockRepository {
     const updated = await this.StockItemModel.findOneAndUpdate(
       { sku, location },
       { $set: setPayload },
-      { upsert: true, new: true }
+      { upsert: true, returnDocument: 'after' }
     ).lean();
     logger.info('Repo: upsertStock completado', {
       location: 'StockMongoRepository.upsertStock',
@@ -221,7 +221,7 @@ export default class StockMongoRepository extends StockRepository {
     const updated = await this.StockItemModel.findOneAndUpdate(
       { sku: event.sku, location: event.location },
       { $set: setPayload },
-      { upsert: true, new: true, session }
+      { upsert: true, returnDocument: 'after', session }
     ).lean();
     const response = { ...updated, eventStatus: 'applied' };
     const cursorRecord = {
@@ -271,7 +271,7 @@ export default class StockMongoRepository extends StockRepository {
         $inc: { stock: qty },
         $set: { lastUpdate: now }
       },
-      { new: false }
+      { returnDocument: 'before' }
     ).lean();
 
     logger.info('Repo: resultado addStockByItemId', {
@@ -300,7 +300,8 @@ export default class StockMongoRepository extends StockRepository {
           }
         }
       ],
-      { new: false }
+      // Mongoose 9 rejects update pipelines unless the query opts in explicitly.
+      { returnDocument: 'before', updatePipeline: true }
     ).lean();
 
     logger.info('Repo: resultado subStockByItemId', {

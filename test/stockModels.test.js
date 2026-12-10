@@ -5,16 +5,18 @@ import { StockSourceCursorModel } from '../src/infrastructure/models/StockSource
 
 const uniqueIndex = (model) => model.schema.indexes().find(([, options]) => options.unique);
 
+// Mongoose 9 dropped the implicit `background: true` (removed from MongoDB 4.2 on),
+// so the declared options are exactly the ones the model sets.
 test('stock update receipts uniquely identify a source event', () => {
   assert.deepEqual(uniqueIndex(StockUpdateEventModel), [
     { source: 1, eventKey: 1 },
-    { unique: true, background: true }
+    { unique: true }
   ]);
 });
 
 test('stock source cursors are unique per source, SKU, and location', () => {
   assert.deepEqual(uniqueIndex(StockSourceCursorModel), [
     { source: 1, sku: 1, location: 1 },
-    { unique: true, background: true }
+    { unique: true }
   ]);
 });
