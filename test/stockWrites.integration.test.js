@@ -48,11 +48,11 @@ test('stock writes and title search behave the same on mongoose 9', { skip: skip
     // Title search: accent and case insensitive, zero stock kept, exact numeric SKU matched.
     const search = searchStock(repository);
     const byTitle = await search({ q: `MUNECA PRUEBA INTEGRACION ${runId}` });
-    assert.equal(byTitle.items.length, 1);
-    assert.equal(byTitle.items[0].sku, String(sku));
-    assert.equal(byTitle.items[0].total, 0);
+    assert.equal(byTitle.length, 1);
+    assert.equal(byTitle[0].sku, String(sku));
+    assert.equal(byTitle[0].total, 0);
     const bySku = await search({ q: String(sku) });
-    assert.equal(bySku.items[0].sku, String(sku));
+    assert.equal(bySku[0].sku, String(sku));
   } finally {
     await StockItemModel.deleteMany({ sku, location });
     await mongoose.disconnect();
