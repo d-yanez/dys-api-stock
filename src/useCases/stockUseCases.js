@@ -30,6 +30,163 @@ export const getBatchStock = (repository) => async (skusParam) => {
   return data;
 };
 
+// Búsqueda de productos (S28/C5): límites del contrato.
+const SEARCH_DEFAULT_LIMIT = 10;
+const SEARCH_MAX_LIMIT = 20;
+const SEARCH_MIN_QUERY_LENGTH = 2;
+const SEARCH_MAX_QUERY_LENGTH = 64;
+
+/**
+ * Accent folds are expanded into regex character classes, so the existing data
+ * (which stores the sheet's original accents) matches with no stored
+ * normalization and no data migration. The `i` flag covers letter case.
+ */
+const ACCENT_FOLDS = ['aáàâäã', 'eéèëê', 'iíìîï', 'oóòôöõ', 'uúùûü', 'nñ', 'cç', 'yýÿ'];
+const ACCENT_LOOKUP = new Map();
+for (const fold of ACCENT_FOLDS) {
+  for (const char of fold) {
+    ACCENT_LOOKUP.set(char, fold);
+  }
+}
+
+const escapeRegexChar = (char) => char.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+class StockSearchQueryError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'StockSearchQueryError';
+    this.code = 'INVALID_QUERY';
+  }
+}
+
+/** Builds the escaped, accent-folded, case-insensitive title regex. */
+export const buildTitleSearchRegex = (query) => {
+  let source = '';
+  for (const char of query.toLowerCase()) {
+    const fold = ACCENT_LOOKUP.get(char);
+    source += fold === undefined ? escapeRegexChar(char) : `[${fold}]`;
+  }
+  return new RegExp(source, 'i');
+};
+
+const parseSearchQuery = (raw) => {
+  if (typeof raw !== 'string') {
+    throw new StockSearchQueryError('q debe ser un string de 2 a 64 caracteres');
+  }
+
+  const q = raw.trim();
+  if (q.length < SEARCH_MIN_QUERY_LENGTH || q.length > SEARCH_MAX_QUERY_LENGTH) {
+    throw new StockSearchQueryError('q debe tener entre 2 y 64 caracteres');
+  }
+  return q;
+};
+
+// Missing or unusable limit falls back to the default (C5 defines no 400 for it).
+const parseSearchLimit = (raw) => {
+  if (typeof raw !== 'string') {
+    return SEARCH_DEFAULT_LIMIT;
+  }
+
+  const text = raw.trim();
+  if (!/^\d+$/.test(text)) {
+    return SEARCH_DEFAULT_LIMIT;
+  }
+
+  const value = Number(text);
+  if (!Number.isSafeInteger(value) || value < 1) {
+    return SEARCH_DEFAULT_LIMIT;
+  }
+  return Math.min(value, SEARCH_MAX_LIMIT);
+};
+
+const parseExactSku = (query) => {
+  if (!/^\d+$/.test(query)) {
+    return null;
+  }
+
+  const sku = Number(query);
+  return Number.isSafeInteger(sku) ? sku : null;
+};
+
+const groupSearchRows = (rows) => {
+  const groups = new Map();
+
+  for (const row of rows) {
+    const sku = Number(row.sku);
+    if (!Number.isFinite(sku)) {
+      continue;
+    }
+
+    const stock = Number(row.stock ?? 0);
+    const normalizedStock = Number.isFinite(stock) ? stock : 0;
+    const group = groups.get(sku) ?? {
+      sku,
+      title: typeof row.title === 'string' ? row.title : '',
+      total: 0,
+      locations: []
+    };
+
+    group.total += normalizedStock;
+    group.locations.push({ location: row.location, stock: normalizedStock });
+    groups.set(sku, group);
+  }
+
+  return [...groups.values()];
+};
+
+const orderSearchGroups = (groups, exactSku) => groups.sort((a, b) => {
+  const aExact = exactSku !== null && a.sku === exactSku;
+  const bExact = exactSku !== null && b.sku === exactSku;
+  if (aExact !== bExact) {
+    return aExact ? -1 : 1;
+  }
+
+  const byTitle = a.title.localeCompare(b.title, 'es', { sensitivity: 'base' });
+  return byTitle !== 0 ? byTitle : a.sku - b.sku;
+});
+
+const searchResponseItem = (group) => ({
+  sku: String(group.sku),
+  title: group.title,
+  total: group.total,
+  locations: group.locations
+    .slice()
+    .sort((a, b) => String(a.location).localeCompare(String(b.location), 'es'))
+});
+
+/**
+ * Read-only product search by title (accent/case-insensitive substring) plus an
+ * exact SKU match when the query is numeric. Grouped by SKU and ordered
+ * exact-SKU first, then by title.
+ */
+export const searchStock = (repository) => async ({ q, limit }) => {
+  const query = parseSearchQuery(q);
+  const maxItems = parseSearchLimit(limit);
+  const exactSku = parseExactSku(query);
+  const titleRegex = buildTitleSearchRegex(query);
+
+  logger.info('UseCase: searchStock entrada', {
+    location: 'searchStock',
+    q: query,
+    limit: maxItems,
+    exactSku
+  });
+
+  const rows = await repository.searchByTitleOrSku({ titleRegex, exactSku });
+  const items = orderSearchGroups(groupSearchRows(rows), exactSku)
+    .slice(0, maxItems)
+    .map(searchResponseItem);
+
+  logger.info('UseCase: searchStock salida', {
+    location: 'searchStock',
+    q: query,
+    records: rows.length,
+    items: items.length
+  });
+
+  return items;
+};
+
 export const updateStock = (repository) => async ({ sku, stock, location, stockItemId }) => {
   logger.info('UseCase: updateStock entrada', {
     location: 'updateStock',

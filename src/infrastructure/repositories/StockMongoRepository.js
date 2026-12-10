@@ -8,6 +8,9 @@ import logger from '../config/logger.js';
 const MAX_TRANSACTION_ATTEMPTS = 3;
 const CONFLICT_CODE = 'STOCK_EVENT_CONFLICT';
 
+// C5: the search query must stay bounded at query time (≤ 3 s).
+const SEARCH_MAX_TIME_MS = 3000;
+
 const conflict = () => {
   const error = new Error('El evento entra en conflicto con un evento almacenado');
   error.code = CONFLICT_CODE;
@@ -65,6 +68,44 @@ export default class StockMongoRepository extends StockRepository {
     logger.info('Repo: resultado findBySkus', {
       location: 'StockMongoRepository.findBySkus',
       skus,
+      count: result.length
+    });
+    return result;
+  }
+
+  /**
+   * Read-only title/SKU search.
+   *
+   * No index is added: the title predicate is an unanchored, case- and
+   * accent-insensitive regex, which cannot use a title index, and the existing
+   * unique { sku, location } index already serves the exact-SKU branch.
+   * The local sheet collection holds one row per SKU and location (thousands at
+   * most), so all matching rows are read to keep `total` exact; maxTimeMS bounds
+   * the query time instead of a row cap.
+   */
+  async searchByTitleOrSku({ titleRegex, exactSku }) {
+    logger.info('Repo: iniciando searchByTitleOrSku', {
+      location: 'StockMongoRepository.searchByTitleOrSku',
+      pattern: titleRegex.source,
+      exactSku
+    });
+
+    const conditions = [{ title: { $regex: titleRegex } }];
+    if (exactSku !== null) {
+      conditions.unshift({ sku: exactSku });
+    }
+
+    const result = await this.StockItemModel.find(
+      conditions.length === 1 ? conditions[0] : { $or: conditions }
+    )
+      .select({ _id: 0, sku: 1, title: 1, stock: 1, location: 1 })
+      .sort({ sku: 1, location: 1 })
+      .maxTimeMS(SEARCH_MAX_TIME_MS)
+      .lean();
+
+    logger.info('Repo: resultado searchByTitleOrSku', {
+      location: 'StockMongoRepository.searchByTitleOrSku',
+      exactSku,
       count: result.length
     });
     return result;

@@ -6,13 +6,13 @@ import {
   updateStock,
   updateStockV2,
   addStockTransaction,
-  subStockTransaction
+  subStockTransaction,
+  searchStock
 } from '../../useCases/stockUseCases.js';
 import StockMongoRepository from '../repositories/StockMongoRepository.js';
 import { notifyStockChange } from '../services/TelegramService.js';
 import logger from '../config/logger.js';
 
-const repo = new StockMongoRepository();
 const stockResponseMapper = (item) => ({
   stockItemId: item.stockItemId,
   sku: item.sku,
@@ -169,16 +169,23 @@ export const createUpdateHandler = ({ repository, notify }) => async (req, res) 
   }
 };
 
-export default class StockController {
+/**
+ * Builds the stock route handlers around an explicit repository, so tests and
+ * new routes can bind a double without touching module state.
+ */
+export const createStockHandlers = ({
+  repository = new StockMongoRepository(),
+  notify = notifyStockChange
+} = {}) => ({
   /**
    * GET /api/stock/:sku
    */
-  static getBySku = async (req, res) => {
+  getBySku: async (req, res) => {
     const { sku } = req.params;
     logger.info('Request GET /api/stock/:sku', { sku });
 
     try {
-      const data = await getStockBySku(repo)(sku);
+      const data = await getStockBySku(repository)(sku);
       const response = data.map(stockResponseMapper);
 
       logger.info('Success GET /api/stock/:sku', { sku, count: response.length });
@@ -187,17 +194,17 @@ export default class StockController {
       logger.error('Error GET /api/stock/:sku', { sku, error: err.message });
       return res.status(500).json({ error: 'Error interno' });
     }
-  };
+  },
 
   /**
    * GET /api/batch/sku?skus=...
    */
-  static getBatch = async (req, res) => {
+  getBatch: async (req, res) => {
     const { skus } = req.query;
     logger.info('Request GET /api/batch/sku', { skus });
 
     try {
-      const data = await getBatchStock(repo)(skus);
+      const data = await getBatchStock(repository)(skus);
       const response = data.map(stockResponseMapper);
 
       logger.info('Success GET /api/batch/sku', { skus, count: response.length });
@@ -206,17 +213,17 @@ export default class StockController {
       logger.error('Error GET /api/batch/sku', { skus, error: err.message });
       return res.status(500).json({ error: 'Error interno' });
     }
-  };
+  },
 
   /**
    * POST /api/stock
    */
-  static update = createUpdateHandler({ repository: repo, notify: notifyStockChange });
+  update: createUpdateHandler({ repository, notify }),
 
   /**
    * POST /api/stock/trx/add
    */
-  static trxAdd = async (req, res) => {
+  trxAdd: async (req, res) => {
     const validation = validateMovementBody(req.body);
     logger.info('Request POST /api/stock/trx/add', { body: req.body });
 
@@ -225,7 +232,7 @@ export default class StockController {
     }
 
     try {
-      const result = await addStockTransaction(repo)({
+      const result = await addStockTransaction(repository)({
         stockItemId: validation.stockItemId,
         qty: validation.qty
       });
@@ -248,12 +255,12 @@ export default class StockController {
       });
       return res.status(500).json({ error: 'Error interno' });
     }
-  };
+  },
 
   /**
    * POST /api/stock/trx/sub
    */
-  static trxSub = async (req, res) => {
+  trxSub: async (req, res) => {
     const validation = validateMovementBody(req.body);
     logger.info('Request POST /api/stock/trx/sub', { body: req.body });
 
@@ -262,7 +269,7 @@ export default class StockController {
     }
 
     try {
-      const result = await subStockTransaction(repo)({
+      const result = await subStockTransaction(repository)({
         stockItemId: validation.stockItemId,
         qty: validation.qty
       });
@@ -286,5 +293,40 @@ export default class StockController {
       });
       return res.status(500).json({ error: 'Error interno' });
     }
-  };
+  },
+
+  /**
+   * GET /api/stock/search?q=...&limit=...
+   * Read-only product title search (accent/case-insensitive) plus exact SKU match.
+   */
+  search: async (req, res) => {
+    const { q, limit } = req.query;
+    logger.info('Request GET /api/stock/search', { q, limit });
+
+    try {
+      const items = await searchStock(repository)({ q, limit });
+
+      logger.info('Success GET /api/stock/search', { q, limit, count: items.length });
+      return res.json({ items });
+    } catch (err) {
+      if (err.code === 'INVALID_QUERY') {
+        logger.warn('Query inválida GET /api/stock/search', { q, error: err.message });
+        return res.status(400).json({ error: 'invalid_query' });
+      }
+
+      logger.error('Error GET /api/stock/search', { q, error: err.message });
+      return res.status(500).json({ error: 'Error interno' });
+    }
+  }
+});
+
+const defaultHandlers = createStockHandlers();
+
+export default class StockController {
+  static getBySku = defaultHandlers.getBySku;
+  static getBatch = defaultHandlers.getBatch;
+  static update = defaultHandlers.update;
+  static trxAdd = defaultHandlers.trxAdd;
+  static trxSub = defaultHandlers.trxSub;
+  static search = defaultHandlers.search;
 }

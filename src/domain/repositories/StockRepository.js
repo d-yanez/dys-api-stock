@@ -10,6 +10,15 @@ export default class StockRepository {
   }
 
   /**
+   * Read-only search used by GET /api/stock/search.
+   * @param {{ titleRegex: RegExp, exactSku: number|null }} params
+   * @returns {Promise<Array<{ sku: number, title: string, stock: number, location: string }>>}
+   */
+  async searchByTitleOrSku({ titleRegex, exactSku }) {
+    throw new Error('Método no implementado');
+  }
+
+  /**
    * @param {{ sku: number, stock: number, location: string, stockItemId?: string }} params
    */
   async upsertStock({ sku, stock, location, stockItemId }) {

@@ -188,3 +188,45 @@ test('transient pre-commit conflicts stop after the bounded retry limit', async 
   assert.equal(sessions.length, 3);
   assert.equal(isRetryableTransactionError(transient), true);
 });
+
+test('search is read-only, bounded to 3s and scoped to title plus exact sku', async () => {
+  const calls = [];
+  const filters = [];
+  const writes = [];
+  const returned = [{ sku: 5, title: 'Café Molido', stock: 1, location: 'BODEGA' }];
+  const chain = {
+    select(projection) { calls.push(['select', projection]); return chain; },
+    sort(spec) { calls.push(['sort', spec]); return chain; },
+    maxTimeMS(ms) { calls.push(['maxTimeMS', ms]); return chain; },
+    async lean() { calls.push(['lean']); return returned; }
+  };
+  const StockItemModel = {
+    find(filter) { filters.push(filter); return chain; },
+    findOne() { writes.push('findOne'); throw new Error('search must be read-only'); },
+    findOneAndUpdate() { writes.push('findOneAndUpdate'); throw new Error('search must be read-only'); },
+    updateOne() { writes.push('updateOne'); throw new Error('search must be read-only'); },
+    deleteMany() { writes.push('deleteMany'); throw new Error('search must be read-only'); }
+  };
+  const repository = new StockMongoRepository({
+    mongoose: {},
+    StockItemModel,
+    StockUpdateEventModel: {},
+    StockSourceCursorModel: {}
+  });
+  const titleRegex = /caf[eé]/i;
+
+  const result = await repository.searchByTitleOrSku({ titleRegex, exactSku: 405 });
+
+  assert.deepEqual(result, returned);
+  assert.deepEqual(filters, [{ $or: [{ sku: 405 }, { title: { $regex: titleRegex } }] }]);
+  assert.deepEqual(calls, [
+    ['select', { _id: 0, sku: 1, title: 1, stock: 1, location: 1 }],
+    ['sort', { sku: 1, location: 1 }],
+    ['maxTimeMS', 3000],
+    ['lean']
+  ]);
+  assert.deepEqual(writes, []);
+
+  await repository.searchByTitleOrSku({ titleRegex, exactSku: null });
+  assert.deepEqual(filters[1], { title: { $regex: titleRegex } });
+});
