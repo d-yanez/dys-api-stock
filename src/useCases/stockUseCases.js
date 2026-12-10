@@ -37,7 +37,9 @@ const SEARCH_MIN_QUERY_LENGTH = 2;
 const SEARCH_MAX_QUERY_LENGTH = 64;
 // Combining diacritical marks (U+0300-U+036F) left after a base letter by NFD.
 const COMBINING_MARKS = /[\u0300-\u036F]/g;
-const OPTIONAL_COMBINING_MARKS = '[\\u0300-\\u036F]*';
+// Literal combining characters (not a \u escape): MongoDB evaluates $regex with PCRE2, which
+// rejects JavaScript-only \u escapes (MongoServerError 51091).
+const OPTIONAL_COMBINING_MARKS = `[${'\u0300'}-${'\u036f'}]*`;
 const IS_LETTER = /\p{L}/u;
 
 /**

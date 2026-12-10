@@ -46,3 +46,28 @@ test('C5 ignores decomposed accents inside stored titles', async () => {
 test('explicit malformed limit is rejected, not silently ignored', async () => {
   await assert.rejects(search([row('Cafe', 1)])({ q: 'cafe', limit: 'abc' }));
 });
+
+// MongoDB evaluates $regex with PCRE2, which rejects JavaScript-only \\u escapes
+// (MongoServerError 51091, caught by the real-Mongo integration run). The pattern sent to the
+// server must carry the literal characters instead.
+test('C5 title pattern is PCRE2-compatible (no \\u escapes in the regex source)', async () => {
+  let sentRegex = null;
+  const capture = searchStock(new StockMongoRepository({
+    StockItemModel: {
+      find(filter) {
+        const titlePart = (filter.$or || [filter]).find(part => part.title);
+        if (titlePart) sentRegex = titlePart.title.$regex;
+        return {
+          select() { return this; },
+          sort() { return this; },
+          maxTimeMS() { return this; },
+          async lean() { return []; }
+        };
+      }
+    }
+  }));
+  await capture({ q: 'azucar' });
+  assert.ok(sentRegex instanceof RegExp);
+  assert.doesNotMatch(sentRegex.source, /\\u/);
+  assert.match('Azúcar', sentRegex);
+});
