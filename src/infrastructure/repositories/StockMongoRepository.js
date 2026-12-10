@@ -8,6 +8,9 @@ import logger from '../config/logger.js';
 const MAX_TRANSACTION_ATTEMPTS = 3;
 const CONFLICT_CODE = 'STOCK_EVENT_CONFLICT';
 
+// C5: the search query must stay bounded at query time (≤ 3 s).
+const SEARCH_MAX_TIME_MS = 3000;
+
 const conflict = () => {
   const error = new Error('El evento entra en conflicto con un evento almacenado');
   error.code = CONFLICT_CODE;
@@ -70,6 +73,68 @@ export default class StockMongoRepository extends StockRepository {
     return result;
   }
 
+  /**
+   * First search read: the rows whose title matches (or the exact SKU), one per
+   * SKU and location, used to select and order the matching SKUs.
+   *
+   * No index is added: the title predicate is an unanchored, case- and
+   * accent-insensitive regex, which cannot use a title index, and the existing
+   * unique { sku, location } index already serves the exact-SKU branch.
+   * maxTimeMS bounds the query time instead of a row cap.
+   */
+  async searchByTitleOrSku({ titleRegex, exactSku }) {
+    logger.info('Repo: iniciando searchByTitleOrSku', {
+      location: 'StockMongoRepository.searchByTitleOrSku',
+      pattern: titleRegex.source,
+      exactSku
+    });
+
+    const conditions = [{ title: { $regex: titleRegex } }];
+    if (exactSku !== null) {
+      conditions.unshift({ sku: exactSku });
+    }
+
+    const result = await this.StockItemModel.find(
+      conditions.length === 1 ? conditions[0] : { $or: conditions }
+    )
+      .select({ _id: 0, sku: 1, title: 1, location: 1 })
+      .sort({ sku: 1, location: 1 })
+      .maxTimeMS(SEARCH_MAX_TIME_MS)
+      .lean();
+
+    logger.info('Repo: resultado searchByTitleOrSku', {
+      location: 'StockMongoRepository.searchByTitleOrSku',
+      exactSku,
+      count: result.length
+    });
+    return result;
+  }
+
+  /**
+   * Second search read (C5): every location row of the selected SKUs, so the
+   * per-SKU total is not limited to the rows whose title matched. Read-only and
+   * bounded to the same 3 s query time.
+   */
+  async findRowsBySkus(skus) {
+    logger.info('Repo: iniciando findRowsBySkus', {
+      location: 'StockMongoRepository.findRowsBySkus',
+      skus
+    });
+
+    const result = await this.StockItemModel.find({ sku: { $in: skus } })
+      .select({ _id: 0, sku: 1, title: 1, stock: 1, location: 1, stockItemId: 1 })
+      .sort({ sku: 1, location: 1 })
+      .maxTimeMS(SEARCH_MAX_TIME_MS)
+      .lean();
+
+    logger.info('Repo: resultado findRowsBySkus', {
+      location: 'StockMongoRepository.findRowsBySkus',
+      skus,
+      count: result.length
+    });
+    return result;
+  }
+
   async upsertStock({ sku, stock, location, stockItemId }) {
     logger.info('Repo: iniciando upsertStock', {
       location: 'StockMongoRepository.upsertStock',
@@ -91,7 +156,7 @@ export default class StockMongoRepository extends StockRepository {
     const updated = await this.StockItemModel.findOneAndUpdate(
       { sku, location },
       { $set: setPayload },
-      { upsert: true, new: true }
+      { upsert: true, returnDocument: 'after' }
     ).lean();
     logger.info('Repo: upsertStock completado', {
       location: 'StockMongoRepository.upsertStock',
@@ -180,7 +245,7 @@ export default class StockMongoRepository extends StockRepository {
     const updated = await this.StockItemModel.findOneAndUpdate(
       { sku: event.sku, location: event.location },
       { $set: setPayload },
-      { upsert: true, new: true, session }
+      { upsert: true, returnDocument: 'after', session }
     ).lean();
     const response = { ...updated, eventStatus: 'applied' };
     const cursorRecord = {
@@ -230,7 +295,7 @@ export default class StockMongoRepository extends StockRepository {
         $inc: { stock: qty },
         $set: { lastUpdate: now }
       },
-      { new: false }
+      { returnDocument: 'before' }
     ).lean();
 
     logger.info('Repo: resultado addStockByItemId', {
@@ -259,7 +324,8 @@ export default class StockMongoRepository extends StockRepository {
           }
         }
       ],
-      { new: false }
+      // Mongoose 9 rejects update pipelines unless the query opts in explicitly.
+      { returnDocument: 'before', updatePipeline: true }
     ).lean();
 
     logger.info('Repo: resultado subStockByItemId', {

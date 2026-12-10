@@ -188,3 +188,101 @@ test('transient pre-commit conflicts stop after the bounded retry limit', async 
   assert.equal(sessions.length, 3);
   assert.equal(isRetryableTransactionError(transient), true);
 });
+
+const searchModelDouble = (rows) => {
+  const calls = [];
+  const filters = [];
+  const writes = [];
+  const chain = {
+    select(projection) { calls.push(['select', projection]); return chain; },
+    sort(spec) { calls.push(['sort', spec]); return chain; },
+    maxTimeMS(ms) { calls.push(['maxTimeMS', ms]); return chain; },
+    async lean() { calls.push(['lean']); return rows; }
+  };
+  const model = {
+    find(filter) { filters.push(filter); return chain; },
+    findOne() { writes.push('findOne'); throw new Error('search must be read-only'); },
+    findOneAndUpdate() { writes.push('findOneAndUpdate'); throw new Error('search must be read-only'); },
+    updateOne() { writes.push('updateOne'); throw new Error('search must be read-only'); },
+    deleteMany() { writes.push('deleteMany'); throw new Error('search must be read-only'); }
+  };
+  const repository = new StockMongoRepository({
+    mongoose: {},
+    StockItemModel: model,
+    StockUpdateEventModel: {},
+    StockSourceCursorModel: {}
+  });
+  return { repository, calls, filters, writes };
+};
+
+test('the first search read is read-only, bounded to 3s and scoped to title plus exact sku', async () => {
+  const returned = [{ sku: 5, title: 'Café Molido', location: 'BODEGA' }];
+  const { repository, calls, filters, writes } = searchModelDouble(returned);
+  const titleRegex = /caf[eé]/i;
+
+  const result = await repository.searchByTitleOrSku({ titleRegex, exactSku: 405 });
+
+  assert.deepEqual(result, returned);
+  assert.deepEqual(filters, [{ $or: [{ sku: 405 }, { title: { $regex: titleRegex } }] }]);
+  assert.deepEqual(calls, [
+    ['select', { _id: 0, sku: 1, title: 1, location: 1 }],
+    ['sort', { sku: 1, location: 1 }],
+    ['maxTimeMS', 3000],
+    ['lean']
+  ]);
+  assert.deepEqual(writes, []);
+
+  await repository.searchByTitleOrSku({ titleRegex, exactSku: null });
+  assert.deepEqual(filters[1], { title: { $regex: titleRegex } });
+});
+
+test('the second search read fetches every row of the requested skus, read-only and bounded to 3s', async () => {
+  const returned = [
+    { sku: 5, title: 'Café Molido', stock: 1, location: 'BODEGA', stockItemId: 'item-1' },
+    { sku: 5, title: 'Café Molido', stock: 0, location: 'TIENDA' }
+  ];
+  const { repository, calls, filters, writes } = searchModelDouble(returned);
+
+  const result = await repository.findRowsBySkus([5, 6]);
+
+  assert.deepEqual(result, returned);
+  assert.deepEqual(filters, [{ sku: { $in: [5, 6] } }]);
+  assert.deepEqual(calls, [
+    ['select', { _id: 0, sku: 1, title: 1, stock: 1, location: 1, stockItemId: 1 }],
+    ['sort', { sku: 1, location: 1 }],
+    ['maxTimeMS', 3000],
+    ['lean']
+  ]);
+  assert.deepEqual(writes, []);
+});
+
+test('findOneAndUpdate calls pin the Mongoose 9 options for pipeline updates and returnDocument', async () => {
+  const now = new Date('2026-12-10T00:00:00.000Z');
+  const captured = [];
+  const { mongoose, sessions } = sessionFactory(work => work());
+  const models = modelsWith();
+  models.StockItemModel.findOneAndUpdate = (filter, update, options) => {
+    captured.push({ filter, update, options });
+    return query({ sku: event.sku, stock: event.stock, location: event.location });
+  };
+  const repository = repositoryWith(mongoose, models);
+
+  await repository.upsertStock({ sku: 7, stock: 2, location: 'BODEGA' });
+  await repository.addStockByItemId({ stockItemId: 'item-1', qty: 3, now });
+  await repository.subStockByItemId({ stockItemId: 'item-1', qty: 3, now });
+  await repository.processStockUpdateEvent(event);
+
+  assert.equal(captured.length, 4);
+  assert.deepEqual(captured[0].options, { upsert: true, returnDocument: 'after' });
+  assert.deepEqual(captured[1].options, { returnDocument: 'before' });
+  // Mongoose 9 throws on update pipelines unless the call opts in explicitly.
+  assert.deepEqual(captured[2].options, { returnDocument: 'before', updatePipeline: true });
+  assert.ok(Array.isArray(captured[2].update), 'the subtraction keeps the aggregation pipeline form');
+  assert.deepEqual(captured[2].update, [
+    { $set: { stock: { $max: [0, { $subtract: ['$stock', 3] }] }, lastUpdate: now } }
+  ]);
+  assert.equal(captured[3].options.upsert, true);
+  assert.equal(captured[3].options.returnDocument, 'after');
+  assert.equal(typeof captured[3].options.session, 'object');
+  assert.equal(sessions.length, 1);
+});
